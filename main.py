@@ -1,17 +1,62 @@
 """Set Cover Blitz: fewest subsets covering {0..U-1}, or -1 if impossible.
 
-Blitz entry, tuned for least CPU on batches of up to 64 instances with
-U <= 40 and M <= 64. The solver is a bitmask branch and bound: dominated
-subsets are dropped first, elements are relabelled by increasing degree
-so the lowest uncovered bit is always a least-covered element, a greedy
-cover caps the answer from above, and a decision search ("cover within
-k subsets?") climbs from a lower bound. The lower bounds are universe
-size over the largest subset and a packing bound: elements no two of
-which share a subset each need their own subset. Failed uncovered masks
-are memoised per k so repeated subproblems cost one dict lookup.
+Rebuilt for the Blitz batch format (up to 64 instances, U <= 40, M <= 64,
+least CPU). Approach, per instance:
+
+1. Reject fast when the union of all subsets misses an element.
+2. Drop empty, duplicate and dominated subsets (a subset contained in
+   another can never be in a strictly better cover).
+3. Relabel elements by increasing degree, so the lowest set bit of the
+   uncovered mask is always a least-covered element: branching on the
+   subsets containing it is the narrowest branch available.
+4. Cap the answer with a greedy cover, floor it with two lower bounds
+   (universe size over the largest subset, and a packing bound: elements
+   pairwise sharing no subset each need their own subset).
+5. Decision search "cover within k subsets?" climbing k from the floor,
+   memoising failed uncovered masks per k.
+
+All set algebra is on Python int bitmasks, so each node is a handful of
+big-int ops and bit_count calls.
 """
 import os
 import sys
+
+
+def bits_of(mask):
+    """Yield the indices of set bits, low to high."""
+    while mask:
+        low = mask & -mask
+        yield low.bit_length() - 1
+        mask ^= low
+
+
+def prune(masks, full):
+    """Unique non-empty masks, largest first, dominated ones removed."""
+    ordered = sorted({m for m in masks if m}, key=int.bit_count, reverse=True)
+    kept = []
+    for m in ordered:
+        if not any(m | k == k for k in kept):
+            kept.append(m)
+    return kept
+
+
+def relabel(masks, U):
+    """Rename elements so rarer elements get lower bit positions."""
+    degree = [0] * U
+    for m in masks:
+        for e in bits_of(m):
+            degree[e] += 1
+    rank = sorted(range(U), key=degree.__getitem__)
+    new_bit = [0] * U
+    for pos, elem in enumerate(rank):
+        new_bit[elem] = 1 << pos
+    renamed = []
+    for m in masks:
+        nm = 0
+        for e in bits_of(m):
+            nm |= new_bit[e]
+        renamed.append(nm)
+    return renamed
 
 
 def solve(U, masks):
@@ -21,140 +66,116 @@ def solve(U, masks):
         union |= m
     if union != full:
         return -1
-    if not full:
+    if full == 0:
         return 0
-    # Dedupe, drop empty, largest first; drop dominated subsets.
-    ms = sorted({m for m in masks if m}, key=int.bit_count, reverse=True)
-    kept = []
-    for m in ms:
-        for k in kept:
-            if m | k == k:
-                break
-        else:
-            kept.append(m)
-    ms = kept
+
+    ms = prune(masks, full)
     if ms[0] == full:
         return 1
-    # Relabel elements by increasing degree.
-    deg = [0] * U
+    ms = tuple(relabel(ms, U))
+
+    # Subsets containing each element, and each element's neighbourhood
+    # (every element sharing a subset with it) for the packing bound.
+    containing = [[] for _ in range(U)]
     for m in ms:
-        x = m
-        while x:
-            b = x & -x
-            deg[b.bit_length() - 1] += 1
-            x ^= b
-    order = sorted(range(U), key=deg.__getitem__)
-    nb = [0] * U
-    for r, e in enumerate(order):
-        nb[e] = 1 << r
-    new = []
-    for m in ms:
-        x = m
-        nm = 0
-        while x:
-            b = x & -x
-            nm |= nb[b.bit_length() - 1]
-            x ^= b
-        new.append(nm)
-    ms = tuple(new)
-    # Subsets containing each element (largest first), and neighbourhoods.
-    eset = [[] for _ in range(U)]
-    for m in ms:
-        x = m
-        while x:
-            b = x & -x
-            eset[b.bit_length() - 1].append(m)
-            x ^= b
-    eset = [tuple(x) for x in eset]
-    neigh = [0] * U
+        for e in bits_of(m):
+            containing[e].append(m)
+    containing = [tuple(x) for x in containing]
+    neighbourhood = []
     for e in range(U):
-        for m in eset[e]:
-            neigh[e] |= m
-    neigh = tuple(neigh)
-    maxsize = ms[0].bit_count()
+        hood = 0
+        for m in containing[e]:
+            hood |= m
+        neighbourhood.append(hood)
+    neighbourhood = tuple(neighbourhood)
+    biggest = ms[0].bit_count()
 
-    def pack_lb(unc, d=99):
-        rem = unc
-        c = 0
-        while rem:
-            b = rem & -rem
-            c += 1
-            if c > d:
-                return c
-            rem &= ~neigh[b.bit_length() - 1]
-        return c
+    def packing_bound(uncovered, cap):
+        """Count pairwise-incompatible uncovered elements, stopping
+        as soon as the count exceeds cap."""
+        rest = uncovered
+        count = 0
+        while rest:
+            elem = (rest & -rest).bit_length() - 1
+            count += 1
+            if count > cap:
+                return count
+            rest &= ~neighbourhood[elem]
+        return count
 
-    lb0 = max((U + maxsize - 1) // maxsize, pack_lb(full))
-    # Greedy upper bound.
-    unc = full
-    g = 0
-    while unc:
-        bestm = 0
-        bg = -1
-        for m in ms:
-            gain = (m & unc).bit_count()
-            if gain > bg:
-                bg = gain
-                bestm = m
-        unc &= ~bestm
-        g += 1
-    if g == lb0:
-        return g
-    seen = {}
+    floor = max(-(-U // biggest), packing_bound(full, U))
 
-    def dfs(unc, d):
-        if not unc:
+    # Greedy cover: an upper bound, often already optimal.
+    uncovered = full
+    greedy = 0
+    while uncovered:
+        best = max(ms, key=lambda m: (m & uncovered).bit_count())
+        uncovered &= ~best
+        greedy += 1
+    if greedy == floor:
+        return greedy
+
+    failed = {}
+
+    def can_cover(uncovered, budget):
+        if uncovered == 0:
             return True
-        if d == 0:
+        if budget == 0:
             return False
-        if (unc.bit_count() + maxsize - 1) // maxsize > d:
+        if -(-uncovered.bit_count() // biggest) > budget:
             return False
-        if pack_lb(unc, d) > d:
+        if packing_bound(uncovered, budget) > budget:
             return False
-        if seen.get(unc, -1) >= d:
+        if failed.get(uncovered, -1) >= budget:
             return False
-        e = (unc & -unc).bit_length() - 1
-        for m in eset[e]:
-            if dfs(unc & ~m, d - 1):
+        # Branch on the least-covered uncovered element (lowest bit),
+        # trying the subsets that cover most of what remains first, so
+        # a feasible budget is usually confirmed on the first descent.
+        elem = (uncovered & -uncovered).bit_length() - 1
+        branches = sorted(
+            containing[elem],
+            key=lambda m: (m & uncovered).bit_count(),
+            reverse=True,
+        )
+        for m in branches:
+            if can_cover(uncovered & ~m, budget - 1):
                 return True
-        if seen.get(unc, -1) < d:
-            seen[unc] = d
+        if failed.get(uncovered, -1) < budget:
+            failed[uncovered] = budget
         return False
 
-    k = lb0
-    while k < g:
-        seen.clear()
-        if dfs(full, k):
+    for k in range(floor, greedy):
+        failed.clear()
+        if can_cover(full, k):
             return k
-        k += 1
-    return g
+    return greedy
 
 
 def run(data):
-    it = list(map(int, data.split()))
-    if not it:
+    numbers = list(map(int, data.split()))
+    if not numbers:
         return b""
-    i = 1
-    out = []
-    for _ in range(it[0]):
-        U, M = it[i], it[i + 1]
-        i += 2
+    pos = 1
+    answers = []
+    for _ in range(numbers[0]):
+        U, M = numbers[pos], numbers[pos + 1]
+        pos += 2
         masks = []
         for _ in range(M):
-            k = it[i]
-            i += 1
-            m = 0
-            for e in it[i:i + k]:
-                m |= 1 << e
-            i += k
-            masks.append(m)
-        out.append(str(solve(U, masks)))
-    return ("\n".join(out) + "\n").encode()
+            size = numbers[pos]
+            pos += 1
+            mask = 0
+            for elem in numbers[pos:pos + size]:
+                mask |= 1 << elem
+            pos += size
+            masks.append(mask)
+        answers.append(str(solve(U, masks)))
+    return ("\n".join(answers) + "\n").encode()
 
 
 def main():
-    # The grader gives one input file in /input and expects the answer in
-    # /output with the same id; fall back to stdin/stdout for local runs.
+    # The grader drops one input file in /input and expects the answer
+    # in /output under the same id; stdin/stdout is the local fallback.
     try:
         names = [n for n in os.listdir("/input") if n.endswith(".in")]
     except OSError:
